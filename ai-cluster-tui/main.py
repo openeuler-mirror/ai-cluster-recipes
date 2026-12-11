@@ -828,3 +828,833 @@ def is_instance(name):
     return bool(re.match(r'vllm-0-(prefill|decode)-\d+-\d+$', name))
 
 
+def occupancy(pods):
+    """npu id -> (role-instance index, instance name), e.g. D-0 / P-0"""
+    occ = {}
+    for p in pods:
+        name = p['name']
+        m = re.match(r'vllm-0-(prefill|decode)-(\d+)-\d+$', name)
+        if not m:
+            continue
+        role = 'P' if m.group(1) == 'prefill' else 'D'
+        tag = '%s-%d' % (role, int(m.group(2)))
+        alias = name.replace('vllm-0-', '', 1)
+        for d in p.get('npus', []):
+            occ[d] = (tag, alias)
+    return occ
+
+
+def age_str(start):
+    try:
+        t = datetime.datetime.strptime(start, '%Y-%m-%dT%H:%M:%SZ')
+        sec = (datetime.datetime.utcnow() - t).total_seconds()
+        if sec < 3600:
+            return '%dm' % int(sec // 60)
+        return '%dh%02dm' % (int(sec // 3600), int((sec % 3600) // 60))
+    except Exception:
+        return '-'
+
+
+def env_items(st):
+    return []          # NPU rows removed; env keeps only component versions and instance status
+
+
+def env_current_line(st, width):
+    c = st.get('coord') or {}
+    model = model_label(c.get('model'))
+    p, d = c.get('p'), c.get('d')
+    inst = 'P%s/D%s' % (p if p is not None else '-', d if d is not None else '-')
+    if not st.get('ts'):
+        return paint(clip(T(' 当前：采集中…', ' Current: collecting…'), width), fg=244)
+    txt = T(' 当前：模型 %s · 实例 %s', ' Current: model %s · instances %s') % (model, inst)
+    return paint(clip(txt, width), fg=244)
+
+
+def render_env(st, width, detail=True):
+    items = env_items(st)
+    if not detail:
+        segs = []
+        for label, val, ok in items:
+            if ok is None:
+                icon, col = paint('…', fg=244), 244
+            elif ok:
+                icon, col = paint('✓', fg=46, bold=True), 46
+            else:
+                icon, col = paint('✗', fg=196, bold=True), 196
+            segs.append(icon + ' ' + paint(label, fg=250) + ' ' + paint(val, fg=col, bold=True))
+        lines = flow(segs, width)
+        lines += [paint(x, fg=244) for x in
+                  wrap_plain(T(EXPLAIN, 'Check: component versions and instance status'), width)]
+        lines.append(env_current_line(st, width))
+        return lines
+
+    expl = {}
+    rows = []
+    for label, val, ok in items:
+        if ok is None:
+            icon, col = paint('…', fg=244), 244
+        elif ok:
+            icon, col = paint('✓', fg=46, bold=True), 46
+        else:
+            icon, col = paint('✗', fg=196, bold=True), 196
+        rows.append(icon + ' ' + paint(pad(label, 14), fg=250) + ' '
+                    + paint(pad(val, 16), fg=231, bold=True) + ' '
+                    + paint(clip(expl.get(label, ''), max(8, width - 34)), fg=244))
+    v = st.get('versions') or {}
+    ver_rows = [
+        ('Motor', v.get('motor', '-'),
+         T('编排框架 · 动态扩缩容 / P-D 实例管理',
+           'Orchestration · autoscaling / P-D instances')),
+        ('CANN', v.get('cann', '-'),
+         T('昇腾计算栈 · 算子 / 通信库', 'Ascend stack · operators / comms')),
+        ('HDK', v.get('hdk', '-'), T('驱动 / 固件', 'Driver / firmware')),
+        ('K8s', v.get('k8s', '-'),
+         T('容器编排 · 节点 / 调度', 'Orchestration · nodes / scheduling')),
+        ('vLLM/DeepInfer', v.get('vllm', '-') + '/26.10',
+         T('推理引擎 · vLLM-Ascend · 已集成 DSpark / Engram / MegaMoE / EPLB / SWA 等特性',
+           'Inference engine · vLLM-Ascend · Integrated: DSpark / Engram / MegaMoE / EPLB / SWA')),
+    ]
+    for label, val, desc in ver_rows:
+        if 'DeepInfer' in label:
+            a, b = label.split('DeepInfer', 1)
+            lab = paint(a, fg=250) + paint('DeepInfer', fg=43, bold=True) + paint(b, fg=250)
+            lab += ' ' * max(0, 14 - vwidth(label))
+        else:
+            lab = paint(pad(label, 14), fg=250)
+        rows.append(paint('✓', fg=46, bold=True) + ' ' + lab + ' '
+                    + paint(pad(val, 16), fg=231, bold=True) + ' '
+                    + paint(clip(desc, max(8, width - 34)), fg=244))
+    rows.append(env_current_line(st, width))
+    return rows
+
+
+def host_footer(st, width):
+    h = st.get('host') or {}
+    if not h:
+        return [paint(T(' 主机资源：数据不可用', ' Host: data unavailable'), fg=244)]
+    nproc = h.get('nproc') or 1
+    up = h.get('uptime') or 0
+    up_s = '%dh%02dm' % (int(up // 3600), int((up % 3600) // 60))
+    segs = [
+        seg('CPU', '%.1f%%' % h.get('cpu_util', 0)),
+        seg(T('核数', 'Cores'), str(nproc)),
+        seg(T('内存', 'Memory'), '%.0f/%.0f GB' % (h.get('mem_used', 0), h.get('mem_total', 0))),
+        seg(T('根盘', 'Root'), '%s/%s (%.0f%%)' % (
+            sz(h.get('root_used', 0)), sz(h.get('root_total', 0)), h.get('root_pct', 0))),
+        seg(T('数据盘', 'Data'), '%s/%s (%.0f%%)' % (
+            sz(h.get('data_used', 0)), sz(h.get('data_total', 0)), h.get('data_pct', 0))),
+        seg(T('运行', 'Uptime'), up_s),
+    ]
+    return flow([paint(T(' 主机资源：', ' Host: '), fg=244)] + segs, width)
+
+
+def alias(name):
+    m = re.match(r'vllm-0-(prefill|decode)-(\d+)-\d+$', name or '')
+    if not m:
+        return name or '-'
+    return ('P-' if m.group(1) == 'prefill' else 'D-') + m.group(2)
+
+
+def engine_groups(pods):
+    """Group by role, keeping only the P/D instances that actually exist"""
+    groups = {'prefill': [], 'decode': []}
+    for p in pods:
+        m = re.match(r'vllm-0-(prefill|decode)-(\d+)-\d+$', p.get('name', ''))
+        if m:
+            groups[m.group(1)].append((int(m.group(2)), p))
+    for k in groups:
+        groups[k].sort(key=lambda x: x[0])
+    return groups
+
+
+def fit(s, w):
+    if vwidth(s) <= w:
+        return s
+    return clip(ANSI_RE.sub('', s), w)
+
+
+def pod_load(p, npus):
+    ids = p.get('npus') or []
+    vals = [npus[i] for i in ids if i in (npus or {})]
+    if not vals:
+        return None, None
+    ai = sum(n.get('util', 0) for n in vals) / float(len(vals))
+    hbm = sum((n.get('hu', 0) / n['ht']) if n.get('ht') else 0 for n in vals) / float(len(vals))
+    return ai, hbm
+
+
+def _load_col(pct):
+    return 51 if pct < 80 else (226 if pct < 95 else 196)
+
+
+def _hbm_col(frac):
+    return 46 if frac < 0.7 else (226 if frac < 0.9 else 196)
+
+
+def _bar_line(label, frac, pct, barw, inner):
+    if frac is None:
+        return pad(paint(' %-5s ' % label, fg=244) + paint('░' * barw, fg=240)
+                   + paint('   -', fg=244), inner)
+    col = _load_col(pct) if label == 'ai core' else _hbm_col(frac)
+    return pad(paint(' %-5s ' % label, fg=244) + paint(bar(frac, barw), fg=col)
+               + paint(' %3d%%' % int(round(pct)), fg=231, bold=True), inner)
+
+
+def pod_card(p, npus, compact=False, seq=1, width=None):
+    """Instance card; border width adapts to the content (width is only the minimum)"""
+    name = alias(p['name'])
+    role = 'Prefill' if name.startswith('P') else 'Decode'
+    ip = p.get('ip') or '-'
+    phase = p.get('phase') or '?'
+    ready = bool(p.get('ready'))
+    missing = bool(p.get('missing'))
+    if missing:
+        state, col = T('未创建', 'Not created'), 240
+    elif ready:
+        state, col = '%s · Ready' % phase, 46
+    elif phase == 'Running':
+        state, col = 'Loading', 226     # container running, engine not ready yet
+    else:
+        state, col = phase, (196 if phase in ('Failed', 'Error', 'CrashLoopBackOff') else 226)
+    ai, hbm = pod_load(p, npus)
+    title = '#%d %s · %s' % (seq, name, role)
+    if compact:
+        if missing:
+            short = T('未创建', 'Not created')
+        else:
+            short = ('Ready' if ready else (T('异常', 'Error') if phase in ('Failed', 'Error', 'CrashLoopBackOff') else 'Loading'))
+        l1 = ' ' + paint(clip(ip, 20), fg=231)
+        r1 = paint(short, fg=col, bold=ready)
+
+        def seg(label, frac, pct, colr, barw=4):
+            lab = label + ' '
+            b = bar(frac, barw) if frac is not None else '░' * barw
+            return (paint(lab, fg=244) + paint(b, fg=(colr if frac is not None else 240))
+                    + ' ' + paint(pct, fg=231))
+
+        ai_pct = '%3d%%' % int(ai) if ai is not None else '   -'
+        hbm_pct = '%3d%%' % int(hbm * 100) if hbm is not None else '   -'
+        line2 = (' ' + seg('ai core', None if ai is None else ai / 100.0, ai_pct,
+                           _load_col(ai) if ai is not None else 240)
+                 + '  ' + seg('HBM', hbm, hbm_pct,
+                              _hbm_col(hbm) if hbm is not None else 240))
+        inner = max(vwidth(l1) + vwidth(r1) + 3, vwidth(line2), vwidth(title) + 6, 24)
+        line1 = l1 + ' ' * max(1, inner - vwidth(l1) - vwidth(r1) - 1) + r1 + ' '
+        lines = [line1, pad(line2, inner)]
+    else:
+        lines = []
+        if not missing:
+            lines.append(paint(' Name  ', fg=244) + paint(p['name'], fg=231, bold=True))
+        lines += [
+            paint(' IP    ', fg=244) + paint(ip, fg=231),
+            paint(' State ', fg=244) + paint(state, fg=col, bold=ready),
+        ]
+        barw = 10
+        ai_s = (' %-5s ' % 'ai core') + (paint(bar(ai / 100.0, barw), fg=_load_col(ai))
+                                         + paint(' %3d%%' % int(round(ai)), fg=231, bold=True)
+                                         if ai is not None else paint('░' * barw, fg=240) + paint('   -', fg=244))
+        hbm_s = (' %-5s ' % 'HBM') + (paint(bar(hbm / 100.0, barw), fg=_hbm_col(hbm / 100.0))
+                                      + paint(' %3d%%' % int(round(hbm)), fg=231, bold=True)
+                                      if hbm is not None else paint('░' * barw, fg=240) + paint('   -', fg=244))
+        lines += [ai_s, hbm_s]
+        inner = max([vwidth(x) for x in lines] + [vwidth(title) + 6, 24])
+        lines = [pad(x, inner) for x in lines]
+    w = inner + 2
+    if width:
+        w = max(w, width)
+        inner = w - 2
+        lines = [pad(x, inner) for x in lines]
+    return box(title, lines, w, border=238, title_fg=45)
+
+
+def pod_row(p, W, npus, seq):
+    name = alias(p['name'])
+    ip = p.get('ip') or '-'
+    phase = p.get('phase') or '?'
+    ready = bool(p.get('ready'))
+    missing = bool(p.get('missing'))
+    if missing:
+        short, col = T('未创建', 'Not created'), 240
+    elif ready:
+        short, col = 'Ready', 46
+    else:
+        short = (T('异常', 'Error') if phase in ('Failed', 'Error', 'CrashLoopBackOff') else 'Loading')
+        col = 196 if phase in ('Failed', 'Error', 'CrashLoopBackOff') else 226
+    ai, hbm = pod_load(p, npus)
+    ai_bar = bar(ai / 100.0, 3) if ai is not None else '░░░'
+    hbm_bar = bar(hbm, 3) if hbm is not None else '░░░'
+    ai_pct = '%3d%%' % int(ai) if ai is not None else '  -'
+    hbm_pct = '%3d%%' % int(hbm * 100) if hbm is not None else '  -'
+    name_s = pad('#%d %s' % (seq, name), 7)
+    ip_s = pad(ip, 15)
+    state_s = pad(short, 6)
+    line = (paint(' ' + name_s + ' ', fg=250)
+            + paint(ip_s + ' ', fg=231)
+            + paint(state_s + ' ', fg=col, bold=ready)
+            + paint('ai core ', fg=244) + paint(ai_bar, fg=(_load_col(ai) if ai is not None else 240))
+            + paint(' ' + ai_pct + '  ', fg=231)
+            + paint('HBM ', fg=244) + paint(hbm_bar, fg=(_hbm_col(hbm) if hbm is not None else 240))
+            + paint(' ' + hbm_pct, fg=231))
+    return pad(fit(line, W), W)
+
+
+def pod_section(st, W, full, show_host):
+    pods = st.get('pods') or []
+    npus = st.get('npus') or {}
+    groups = engine_groups(pods)
+    items = [(role, idx, p) for role in ('prefill', 'decode') for idx, p in groups[role]]
+    n = len(items)
+    ready = sum(1 for _, _, p in items if p.get('ready'))
+    pn, dn = len(groups['prefill']), len(groups['decode'])
+    summary = paint(' Pod %d · Ready %d · P=%d D=%d' % (n, ready, pn, dn), fg=244)
+    content = [summary]
+    if not items:
+        content.append(pad(paint(T(' 无 P/D 实例', ' No P/D instances'), fg=240), W - 2))
+    elif full:
+        seq = 0
+        for role in ('prefill', 'decode'):
+            group = groups[role]
+            if not group:
+                continue
+            cards = []
+            for _, p in group:
+                seq += 1
+                cards.append(pod_card(p, npus, compact=True, seq=seq))
+            # Column count from the actual card width: one row if it fits, else wrap
+            card_w = max(vwidth(x) for c in cards for x in c)
+            cols = min(len(cards), max(1, (W - 2 + 1) // (card_w + 1)))
+            # When wrapping, avoid a lone card on the last row; keep the two rows balanced
+            if 1 < cols < len(cards) and len(cards) % cols == 1:
+                cols -= 1
+            rows = []
+            for i in range(0, len(cards), cols):
+                g = cards[i:i + cols]
+                while len(g) < cols:
+                    g.append([' ' * card_w for _ in range(len(cards[0]))])
+                rows += hjoin(g, gap=1)
+            content += [pad(x, W - 2) for x in rows]
+    else:
+        seq = 0
+        for role in ('prefill', 'decode'):
+            for _, p in groups[role]:
+                seq += 1
+                content.append(pod_row(p, W - 2, npus, seq))
+    if show_host:
+        content += host_footer(st, W - 2)
+    return box(T('Pod 信息 · P/D 实例', 'Pods · P/D Instances'), content, W, border=238, title_fg=45)
+
+
+def node_card(idx, npus, occ, width):
+    ids = [idx * 2, idx * 2 + 1]
+    inner = width - 2
+    lines = []
+    for i in ids:
+        n = npus.get(i)
+        if not n:
+            lines.append(pad(paint(' npu%d ' % i, fg=244) + paint(T('● -- 采样中…', '● -- sampling…'), fg=240), inner))
+            continue
+        tag, alias = occ.get(i, (None, None))
+        tag_col = 51 if tag and tag.startswith('P') else 213 if tag and tag.startswith('D') else 240
+        tag_s = paint(tag or '·', fg=tag_col, bold=bool(tag))
+        dot = paint('●', fg=(46 if n['health'] == 'OK' else 196))
+        line = ' npu%d %s%s ai core ' % (i, dot, tag_s) + paint('%3d%%' % n['util'], fg=231, bold=True)
+        if n.get('power') is not None:
+            line += paint(' %3.0fW' % n['power'], fg=244)
+        avail = inner - vwidth(line) - 2
+        if alias and avail >= 12:
+            line += '  ' + paint(clip(alias, avail), fg=240)
+        lines.append(pad(line, inner))
+
+        frac = (n['hu'] / n['ht']) if n['ht'] else 0.0
+        col = 46 if frac > 0.5 else (226 if frac > 0.05 else 240)
+        prefix = '     HBM '
+        tail = ' %3d%%' % int(round(frac * 100))
+        if inner >= 32:
+            tail += ' %d/%dG' % (n['hu'] // 1024, n['ht'] // 1024)
+        if n.get('temp') is not None:
+            tail += ' %.0f°C' % n['temp']
+        bar_w = max(4, inner - vwidth(prefix) - vwidth(tail) - 1)
+        lines.append(pad(prefix + paint(bar(frac, bar_w), fg=col) + tail, inner))
+    return box('node-%d · npu%d-%d' % (idx, ids[0], ids[1]), lines, width, border=238, title_fg=45)
+
+
+def node_section(st, W, full, show_host):
+    npus = st.get('npus') or {}
+    occ = occupancy(st.get('pods') or [])
+    health = sum(1 for n in npus.values() if n['health'] == 'OK')
+    used = len(occ)
+    hbm_u = sum(n['hu'] for n in npus.values()) / 1024.0
+    hbm_t = sum(n['ht'] for n in npus.values()) / 1024.0
+    if full:
+        wide = (W - 2) >= 115
+        if wide:
+            cw_ = max(26, (W - 2 - 3) // 4)
+            cards = [node_card(i, npus, occ, cw_) for i in range(4)]
+            joined = hjoin(cards, gap=1)
+        else:
+            cw_ = max(26, (W - 2 - 1) // 2)
+            cards = [node_card(i, npus, occ, cw_) for i in range(4)]
+            joined = hjoin(cards[:2], gap=1) + hjoin(cards[2:], gap=1)
+        joined = [pad(x, W - 2) for x in joined]
+        if W >= 110:
+            title = T(
+                '节点信息 · 4 节点 × 2 卡模拟 · 健康 %d/%d · 占用 %d · 空闲 %d · '
+                'HBM %.0f/%.0fG · P=Prefill D=Decode',
+                'Nodes · 4 nodes × 2 cards (sim) · healthy %d/%d · used %d · free %d · '
+                'HBM %.0f/%.0fG · P=Prefill D=Decode') % (
+                health, len(npus), used, max(0, len(npus) - used), hbm_u, hbm_t)
+        else:
+            title = T('节点信息 · 4 节点 × 2 卡 · 健康 %d/%d · 占用 %d/%d',
+                      'Nodes · 4 nodes × 2 cards · healthy %d/%d · used %d/%d') % (
+                health, len(npus), used, len(npus))
+        content = joined + (host_footer(st, W - 2) if show_host else [])
+        return box(title, content, W, border=238, title_fg=45)
+
+    rows = []
+    for idx in range(4):
+        parts = []
+        for i in (idx * 2, idx * 2 + 1):
+            n = npus.get(i)
+            tag = occ.get(i, (None, None))[0]
+            if not n:
+                parts.append('npu%d --' % i)
+            else:
+                pct = int(round(n['hu'] / n['ht'] * 100)) if n['ht'] else 0
+                parts.append('npu%d %s ai core %3d%% HBM%3d%%' % (i, tag or '·', n['util'], pct))
+        rows.append(pad(clip(' node-%d  %s' % (idx, '   '.join(parts)), W - 2), W - 2))
+    content = rows + (host_footer(st, W - 2) if show_host else [])
+    title = T('节点信息 · 4 节点 × 2 卡 · 健康 %d/%d · 占用 %d/%d',
+              'Nodes · 4 nodes × 2 cards · healthy %d/%d · used %d/%d') % (
+        health, len(npus), used, len(npus))
+    return box(title, content, W, border=238, title_fg=45)
+
+
+def feature_row(f, i, selected, width, script_w=0, disabled=False):
+    marker = '▸' if selected else ' '
+    name = feature_name(f)
+    desc_s = feature_desc(f)
+    name_w = max(vwidth(feature_name(x)) for x in FEATURES) + 2
+    desc_max = max(vwidth(feature_desc(x)) for x in FEATURES)
+    status = T('就绪', 'Ready') if f['ready'] else T('开发中', 'WIP')
+    desc_w = min(desc_max, max(8, width - 10 - (7 + name_w) - (script_w + 3 if script_w else 0)))
+    desc = pad(clip(desc_s, desc_w), desc_w)
+    if disabled:
+        left = '   %d.  %s%s' % (i + 1, pad(name, name_w), desc)
+        plain = pad(left, width - 10) + lpad(status, 8) + '  '
+        return paint(plain, fg=240)
+    scr = ''
+    if script_w:
+        scr = pad(clip(f.get('script') or '—', script_w), script_w)
+    left = ' %s %d.  %s%s' % (marker, i + 1, pad(name, name_w), desc)
+    if script_w:
+        left += '   ' + scr
+    plain = pad(left, width - 10) + lpad(status, 8) + '  '
+    if selected:
+        return paint(plain, rev=True, bold=True)
+    seg_ = (' ' + paint(marker, fg=51, bold=True) + ' %d.  ' % (i + 1)
+            + paint(pad(name, name_w), fg=231, bold=True)
+            + paint(desc, fg=244))
+    if script_w:
+        seg_ += '   ' + paint(scr, fg=240)
+    seg_ = pad(seg_, width - 10) + paint(lpad(status, 8), fg=(46 if f['ready'] else 226), bold=True) + '  '
+    return pad(seg_, width)
+
+
+def feature_section(sel, W, show_legend, show_detail, service_state):
+    rows = []
+    if service_state == 'up':
+        rows.append(paint(T(' ✓ 服务运行中', ' ✓ Service running'), fg=46, bold=True)
+                    + paint(T('  P/D 实例已就绪，特性可用',
+                               '  P/D instances ready, features available'), fg=244))
+        rows.append(paint(T('   连接信息  ', '   Connection  '), fg=244)
+                    + paint('http://%s:31015' % baremetal_ip(), fg=231))
+    elif service_state == 'loading':
+        spin = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[int(time.time() * 5) % 10]
+        rows.append(paint(T(' [ 加载中… ]', ' [ Loading… ]'), fg=226, bold=True)
+                    + paint(T('  模型加载中，等待可服务 %s',
+                               '  Model loading, waiting for readiness %s') % spin, fg=244))
+    elif service_state == 'starting':
+        spin = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[int(time.time() * 5) % 10]
+        msg = (T('部署完成，等待服务就绪', 'Deploy done, waiting for readiness')
+               if SERVICE.get('deploy_done') else T('正在部署服务', 'Deploying service'))
+        rows.append(paint(T(' [ 启动中… ]', ' [ Starting… ]'), fg=226, bold=True)
+                    + paint('  %s %s' % (msg, spin), fg=244))
+    else:
+        btn = paint(T(' [ 启动服务 ] ', ' [ Start Service ] '), fg=51, bold=True, rev=True)
+        msg = (T('上次启动失败，Enter 重试', 'Last start failed, Enter to retry')
+               if service_state == 'error'
+               else T('服务未启动，特性暂不可用', 'Service not started; features unavailable'))
+        rows.append(paint(' ▸ ', fg=51, bold=True) + btn
+                    + paint('  ' + msg, fg=(196 if service_state == 'error' else 244)))
+    rows.append(paint(' ' + '─' * max(0, W - 4), fg=238))
+    disabled = service_state != 'up'
+    rows += [feature_row(f, i, (not disabled) and i == sel, W - 2, disabled=disabled)
+             for i, f in enumerate(FEATURES)]
+    if show_detail:
+        label = T(' ── 特性说明 ', ' ── Details ')
+        fill = '─' * max(0, (W - 2) - vwidth(label))
+        rows.append(paint(label + fill, fg=238))
+        for line in feature_detail(sel):
+            for x in wrap_plain(line, max(8, W - 4)):
+                rows.append(paint(' ' + x, fg=(240 if disabled else 244)))
+    if show_legend:
+        text = (T('说明：服务启动后，就绪项按 Enter 进入；开发中项暂不可用。',
+                  'Note: after the service starts, press Enter on a ready item; WIP items are unavailable.')
+                if not disabled else
+                T('说明：先按 Enter 启动服务，服务就绪后特性才可用。',
+                  'Note: press Enter to start the service first; features unlock when ready.'))
+        for x in wrap_plain(text, W - 2):
+            rows.append(paint(' ' + x, fg=244))
+    if not disabled:
+        title = T('特性选择 · ↑↓ 移动   Enter 进入   L 语言',
+                  'Features · ↑↓ move   Enter open   L language')
+    elif service_state in ('loading', 'starting'):
+        title = T('特性选择 · 等待服务就绪', 'Features · waiting for service')
+    else:
+        title = T('特性选择 · Enter 启动服务', 'Features · Enter to start service')
+    return box(title, rows, W)
+
+
+def status_line(st, notice):
+    if notice:
+        return paint(' ' + clip(notice, WIDTH - 1), fg=226, bold=True)
+    with PROGRESS_LOCK:
+        step = PROGRESS['step']
+        total = PROGRESS['total']
+        label = PROGRESS['label']
+        tstep = PROGRESS.get('ts', time.time())
+    prog = None
+    initial = (not st.get('ts')) or (APP_START and time.time() - APP_START < 2.0)
+    if initial:
+        smooth = step + min(0.8, (time.time() - tstep) / 1.5)
+        filled = int(round(10.0 * smooth / total)) if total else 0
+        filled = max(0, min(10, filled))
+        bar = '█' * filled + '░' * (10 - filled)
+        spin = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[int(time.time() * 5) % 10]
+        prog = T('读取信息 [%s] %d/%d  %s %s',
+                 'Reading [%s] %d/%d  %s %s') % (bar, step, total, label, spin)
+        if not st.get('ts'):
+            return paint(clip(' ' + prog, WIDTH - 1), fg=51, bold=True)
+    model = model_label(st['coord'].get('model'))
+    p, d = st['coord'].get('p'), st['coord'].get('d')
+    inst = 'P%s/D%s' % (p if p is not None else '-', d if d is not None else '-')
+    if WIDTH >= 100:
+        left = T(' %s  ·  model %s  ·  实例 %s  ·  ',
+                 ' %s  ·  model %s  ·  instances %s  ·  ') % (
+            time.strftime('%Y-%m-%d %H:%M:%S'), model, inst)
+    else:
+        left = T(' %s  model %s  %s  ', ' %s  model %s  %s  ') % (
+            time.strftime('%H:%M:%S'), model, inst)
+    if prog:
+        hint = prog
+    else:
+        if service_up(st):
+            hint = T('↑↓ 选择   Enter 进入   L 语言   q 退出',
+                     '↑↓ select   Enter open   L language   q quit')
+        elif basic_service_up(st):
+            hint = T('模型加载中…   q 退出', 'Model loading…   q quit')
+        elif SERVICE.get('error'):
+            hint = T('启动失败，Enter 重试   q 退出', 'Start failed, Enter retry   q quit')
+        elif SERVICE['starting'] or service_deploying(st):
+            hint = T('服务启动中…   q 退出', 'Service starting…   q quit')
+        else:
+            hint = T('Enter 启动服务   q 退出', 'Enter to start service   q quit')
+    if vwidth(left) + vwidth(hint) > WIDTH:
+        left = clip(left, max(0, WIDTH - vwidth(hint) - 2)).rstrip() + ' '
+        hint = clip(hint, WIDTH)
+    return paint(left, fg=244) + paint(hint, fg=51)
+
+
+def logo_block(big, W, tagline, gap):
+    L = []
+    if big:
+        for r, ln in enumerate(big_text('OPENEULER')):
+            L.append(center(paint(ln, fg=LOGO_PALETTE[r], bold=True), W))
+        if gap:
+            L.append('')
+        L.extend(sub_banner(W))
+    else:
+        L.append(center(paint('openEuler · AI Infra', fg=51, bold=True)
+                        + paint(' · ' + APP_VERSION, fg=244), W))
+    if tagline:
+        tag = T('openEuler · Ascend 950 推理集群控制台',
+                'openEuler · Ascend 950 Inference Cluster Console')
+        L.append(center(paint(clip(tag, W), fg=244), W))
+    return L
+
+
+def render_frame(st, sel, notice):
+    global WIDTH, HEIGHT
+    W, H, pad = term_size()
+    WIDTH, HEIGHT = W, H
+
+    big_logo = W >= 94
+    logo_gap = True
+    tagline = True
+    blanks = True
+    env_detail = True
+    full_nodes = True
+    show_env = True
+    show_nodes = True
+    show_host = True
+    show_legend = True
+    show_detail = True
+
+    if service_up(st):
+        service_state = 'up'
+    elif basic_service_up(st):
+        service_state = 'loading'
+    elif SERVICE.get('error'):
+        service_state = 'error'
+    elif SERVICE['starting'] or service_deploying(st):
+        service_state = 'starting'
+    else:
+        service_state = 'down'
+
+    def assemble_body():
+        secs = [logo_block(big_logo, W, tagline, logo_gap)]
+        if show_env:
+            secs.append(box(T('环境检查', 'Environment'), render_env(st, W - 2, env_detail), W))
+        if show_nodes:
+            secs.append(pod_section(st, W, full_nodes, show_host))
+        secs.append(feature_section(sel, W, show_legend, show_detail, service_state))
+        gap = 1 if blanks else 0
+        lines = []
+        for i, sec in enumerate(secs):
+            if i > 0:
+                lines += [''] * gap
+            lines += sec
+        return lines
+
+    body = assemble_body()
+    for _ in range(16):
+        if len(body) + 1 <= H:
+            break
+        if big_logo and logo_gap:
+            logo_gap = False
+        elif tagline:
+            tagline = False
+        elif show_host:
+            show_host = False
+        elif show_legend:
+            show_legend = False
+        elif blanks:
+            blanks = False
+        elif env_detail:
+            env_detail = False
+        elif full_nodes:
+            full_nodes = False
+        elif show_detail:
+            show_detail = False
+        elif big_logo:
+            big_logo = False
+        elif show_env:
+            show_env = False
+        elif show_nodes:
+            show_nodes = False
+        else:
+            break
+        body = assemble_body()
+
+    status = status_line(st, notice)
+    available = max(0, H - 1)
+    if len(body) > available:
+        body = body[:available]
+    extra = available - len(body)
+    top = extra // 2
+    bottom = extra - top
+    lines = [''] * top + body + [''] * bottom + [status]
+    if pad:
+        lines = [' ' * pad + ln for ln in lines]
+    return '\n'.join(lines)
+
+
+# ---------------- Keyboard and main loop ----------------
+def read_key(fd, timeout):
+    """Unbuffered read: use os.read so the text layer cannot swallow ESC [ B as a bare Esc"""
+    r, _, _ = select.select([fd], [], [], timeout)
+    if not r:
+        return None
+    b = os.read(fd, 1)
+    if not b:
+        return None
+    if b == b'\x1b':
+        r2, _, _ = select.select([fd], [], [], 0.02)
+        if not r2:
+            return 'esc'
+        if os.read(fd, 1) == b'[':
+            r3, _, _ = select.select([fd], [], [], 0.02)
+            if r3:
+                return {b'A': 'up', b'B': 'down', b'C': 'right', b'D': 'left'}.get(os.read(fd, 1))
+        return None
+    ch = b.decode('utf-8', 'ignore')
+    if ch in ('\r', '\n'):
+        return 'enter'
+    if ch in ('q', 'Q'):
+        return 'quit'
+    if ch in '1234':
+        return 'num' + ch
+    if ch == 'j':
+        return 'down'
+    if ch == 'k':
+        return 'up'
+    if ch in ('l', 'L'):
+        return 'lang'
+    return None
+
+
+def kill_remote_bench():
+    """Best-effort stop of in-container load, so requests are not still sent after Ctrl-C"""
+    try:
+        subprocess.run(['kubectl', 'exec', '-n', NS, PREFILL_POD, '--',
+                        'pkill', '-9', '-f', 'vllm [b]ench serve'],
+                       capture_output=True, timeout=8)
+    except Exception:
+        pass
+
+
+def launch(i, fd, old):
+    """Run a feature script in-screen (T1): keep the alternate screen, child only draws frames"""
+    f = FEATURES[i]
+    path = os.path.join(BASE_DIR, f['script'])
+    if not f.get('embedded'):
+        # Scripts without --embedded support yet keep the old standalone full-screen path
+        sys.stdout.write('\033[?25h\033[?1049l')
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        try:
+            return subprocess.run([sys.executable, path], cwd=BASE_DIR).returncode
+        finally:
+            sys.stdout.write('\033[?1049h\033[?25l\033[2J')
+            sys.stdout.flush()
+            tty.setcbreak(fd)
+    cmd = ([sys.executable, path] + list(f.get('args') or [])
+           + ['--lang', LANG, '--embedded'])
+    proc = subprocess.Popen(cmd, cwd=BASE_DIR)
+    try:
+        while True:
+            try:
+                return proc.wait()
+            except KeyboardInterrupt:
+                # Ctrl-C goes to both parent and child: let the child wind down first,
+                # then stop the remote load as a fallback
+                try:
+                    rc = proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        rc = proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        rc = proc.wait()
+                kill_remote_bench()
+                return rc
+    finally:
+        sys.stdout.write('\033[H\033[2J')
+        sys.stdout.flush()
+
+
+def main():
+    global COLOR_ON, OVERRIDE_W, OVERRIDE_H, LANG
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--snapshot', action='store_true', help='仅渲染一帧后退出')
+    ap.add_argument('--lang', choices=['en', 'zh'], default='en')
+    ap.add_argument('--no-color', action='store_true')
+    ap.add_argument('--width', type=int, default=0)
+    ap.add_argument('--height', type=int, default=0)
+    a = ap.parse_args()
+    COLOR_ON = (not a.no_color) and os.environ.get('NO_COLOR') is None
+    OVERRIDE_W, OVERRIDE_H = a.width, a.height
+    LANG = a.lang
+
+    if a.snapshot:
+        st = collect_all()
+        st['serve_ok'] = basic_service_up(st) and probe_serve((st.get('coord') or {}).get('model'))
+        sys.stdout.write(render_frame(st, 0, None) + '\n')
+        return
+
+    global APP_START
+    APP_START = time.time()
+
+    if not sys.stdin.isatty():
+        print('需要交互终端；可用 --snapshot 预览界面。', file=sys.stderr)
+        return
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    stop = threading.Event()
+    threading.Thread(target=collector_loop, args=(stop,), daemon=True).start()
+    threading.Thread(target=probe_loop, args=(stop,), daemon=True).start()
+
+    sel, notice, notice_until = 0, None, 0.0
+    sys.stdout.write('\033[?1049h\033[?25l\033[2J')
+    sys.stdout.flush()
+    try:
+        tty.setcbreak(fd)
+        while True:
+            poll_service()
+            st = snapshot_state()
+            if service_up(st) and SERVICE['starting']:
+                SERVICE['starting'] = False
+                SERVICE['error'] = None
+            frame = render_frame(st, sel, notice)
+            body = '\n'.join(ln + '\033[K' for ln in frame.split('\n'))
+            sys.stdout.write('\033[H' + body + '\033[J')
+            sys.stdout.flush()
+
+            key = read_key(fd, 0.4)
+            now = time.time()
+            if notice and now > notice_until:
+                notice = None
+            if key is None:
+                continue
+
+            if key == 'quit':
+                break
+
+            if key == 'lang':
+                LANG = 'zh' if LANG == 'en' else 'en'
+                continue
+
+            if not service_up(st):
+                basic = basic_service_up(st)
+                deploying = service_deploying(st)
+                if key == 'enter' and not SERVICE['starting'] and (
+                        SERVICE.get('error') or (not deploying and not basic)):
+                    if start_service():
+                        notice, notice_until = T('正在启动服务…', 'Starting service…'), now + 3
+                    else:
+                        notice, notice_until = SERVICE.get('error') or T('启动失败', 'Start failed'), now + 3
+                continue
+
+            if key in ('up', 'k'):
+                sel = (sel - 1) % len(FEATURES)
+            elif key in ('down', 'j'):
+                sel = (sel + 1) % len(FEATURES)
+            elif key.startswith('num'):
+                idx = int(key[3]) - 1
+                if 0 <= idx < len(FEATURES):
+                    sel = idx
+            elif key == 'enter':
+                f = FEATURES[sel]
+                if not f['ready']:
+                    notice, notice_until = T('『%s』界面开发中，敬请期待', '"%s" is under development') % feature_name(f), now + 3
+                elif not os.path.exists(os.path.join(BASE_DIR, f['script'])):
+                    notice, notice_until = T('未找到 %s', 'Not found: %s') % f['script'], now + 3
+                else:
+                    code = launch(sel, fd, old)
+                    if code in (0, None):
+                        notice, notice_until = T('已返回主界面', 'Back to main'), time.time() + 2
+                    else:
+                        notice, notice_until = T('运行异常退出 (code %s)', 'Exited with error (code %s)') % code, time.time() + 3
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        sys.stdout.write('\033[?25h\033[?1049l')
+        sys.stdout.flush()
+
+
+if __name__ == '__main__':
+    main()
