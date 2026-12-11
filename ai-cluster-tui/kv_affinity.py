@@ -544,3 +544,545 @@ def cond_url():
         _COND_IP['ip'] = (so or '').strip()
     return f'http://{_COND_IP["ip"]}:13333'
 
+def get_prefill_pods():
+    so, _ = run(['kubectl', 'get', 'pods', '-n', NS, '-o', 'json'], 30)
+    try:
+        items = json.loads(so)['items']
+    except Exception:
+        return []
+    pods = []
+    for it in items:
+        name = it.get('metadata', {}).get('name', '')
+        cs = it.get('status', {}).get('containerStatuses') or []
+        if re.match(r'vllm-0-prefill-\d+-\d+$', name) and \
+                it.get('status', {}).get('phase') == 'Running' and \
+                all(c.get('ready') for c in cs):
+            rc = cs[0].get('restartCount', 0) if cs else 0
+            ip = it.get('status', {}).get('podIP', '')
+            pods.append(dict(name=name, ip=ip,
+                             ready=engine_up(name, ip, rc)))
+    return sorted(pods, key=lambda p: p['name'])
+
+def cr_min(replicas):
+    so, se = run(['kubectl', 'patch', 'inferservicesets.mindcluster.huawei.com', 'vllm', '-n', NS,
+                  '--type', 'json', '-p',
+                  json.dumps([{'op': 'replace',
+                               'path': '/spec/template/roles/3/scalingPolicy/spec/minReplicas',
+                               'value': replicas},
+                              {'op': 'replace',
+                               'path': '/spec/template/roles/4/scalingPolicy/spec/minReplicas',
+                               'value': replicas}])], 60)
+    if replicas == 2:
+        ev('CR scalingPolicy.minReplicas: 2')
+
+def gen_text(ntok, seed):
+    rng = random.Random(seed)
+    words = []
+    while sum(len(w) + 1 for w in words) < ntok * 4:
+        words.append(''.join(rng.choices(string.ascii_lowercase, k=rng.randint(3, 9))))
+    return ' '.join(words)
+
+def chat(url, model, prompt, max_tokens=32):
+    body = json.dumps(dict(model=model, prompt=prompt, max_tokens=max_tokens, stream=True)).encode()
+    t0 = time.time()
+    ttft, err = None, None
+    try:
+        resp = ureq.urlopen(ureq.Request(url, data=body, headers={'Content-Type': 'application/json'}), timeout=300)
+        for raw in resp:
+            line = raw.decode('utf-8', 'ignore').strip()
+            if line.startswith('data:'):
+                if ttft is None and '[DONE]' not in line:
+                    ttft = (time.time() - t0) * 1000
+                if '[DONE]' in line:
+                    break
+    except Exception as e:
+        if ttft is None:
+            err = str(e)
+    return ttft, err
+
+def sched_lines(since_dt):
+    ts = (since_dt.strftime('%Y-%m-%dT%H:%M:%S.') + f'{since_dt.microsecond // 1000:03d}Z')
+    so, _ = run(['kubectl', 'logs', '-n', NS, 'deploy/vllm-0-coordinator-0', '--since-time', ts], 30)
+    lines = []
+    for line in (so or '').splitlines():
+        if 'scheduled role=prefill' not in line:
+            continue
+        def g(k, ln=line):
+            m = re.search(k + r'=([^ ]+)', ln)
+            return m.group(1) if m else None
+        d = dict(policy=g('policy'), matched=g('matched'), input=g('input_tokens'),
+                 load=g('load'), committed=g('committed'), score=g('score'),
+                 proposed=g('proposed'))
+        if d['matched'] and d['matched'] != 'None' and d['matched'].isdigit() \
+                and d['input'] and d['input'].isdigit() and int(d['input']) > 0:
+            d['rate'] = int(d['matched']) / int(d['input'])
+        else:
+            d['rate'] = None
+        lines.append(d)
+    return lines
+
+def cond_workers():
+    try:
+        return json.loads(curl_text(cond_url() + '/workers') or '{}')
+    except Exception:
+        return {}
+
+def prop2pod(proposed, pods):
+    try:
+        idx = int((proposed or '').split('-')[0])
+    except Exception:
+        return None
+    key = (len(pods), tuple(p['name'] for p in pods))
+    if _INST['key'] != key or idx not in _INST['map']:
+        m = {}
+        ip2name = {p.get('ip'): p['name'] for p in pods if p.get('ip')}
+        j = cond_workers()
+        def walk(o):
+            if isinstance(o, dict):
+                iid = o.get('instance_id') or o.get('instanceId')
+                mm = re.search(r'(\d+)\s*$', str(iid)) if iid else None
+                if mm:
+                    for ip in re.findall(r'tcp://([\d.]+):', json.dumps(o)):
+                        if ip in ip2name:
+                            m[int(mm.group(1))] = ip2name[ip]
+                for v in o.values():
+                    walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v)
+        walk(j)
+        if m:
+            _INST['key'] = key
+            _INST['map'] = m
+    if _INST['map']:
+        return _INST['map'].get(idx)
+    return pods[idx - 1]['name'] if 1 <= idx <= len(pods) else None
+
+def fmt_sl(sl, pods):
+    if not sl:
+        return T('无调度日志', 'no schedule log')
+    inst = alias(prop2pod(sl.get('proposed'), pods) or T('未知实例', 'unknown instance'))
+    r_ = sl.get('rate')
+    return (f'{inst}[{sl.get("policy")}]'
+            + (T(' 命中率=%.1f%%', ' hit rate=%.1f%%') % (r_ * 100) if r_ is not None else ''))
+
+# ---------------- Phase helpers ----------------
+def send(url, model, prompt, max_tokens, res, key):
+    ttft, err = chat(url, model, prompt, max_tokens)
+    res[key] = dict(ttft=ttft, err=err)
+
+def canary(url, model, prompt, pods, tries=4):
+    """Silent affinity link check: a same-prefix request should get kv_cache_affinity
+    with matched>0; on failure wait 30s and retry"""
+    for k in range(tries):
+        since = datetime.datetime.utcnow()
+        chat(url, model, prompt, 8)
+        time.sleep(0.6)
+        lines = session_lines(sched_lines(since))
+        sl = lines[-1] if lines else None
+        if sl and sl.get('policy') == 'kv_cache_affinity' \
+                and sl.get('matched', 'None') not in (None, 'None') and sl['matched'].isdigit() \
+                and int(sl['matched']) > 0:
+            return True
+        ev(T('链路自检第%d次未通过,等30s重试',
+             'Link check attempt %d failed; retry in 30s') % (k + 1))
+        time.sleep(30)
+    return False
+
+def row_of(sl, pods, tag, ttft):
+    inst = prop2pod(sl.get('proposed'), pods) if sl else '未知'
+    m = (sl or {}).get('matched')
+    r_ = (sl or {}).get('rate')
+    return dict(tag=tag, inst=inst or T('未知', 'unknown'), dn=alias(inst or T('未知', 'unknown')),
+                policy=(sl or {}).get('policy') or '-',
+                matched=m or 'None', inp=(sl or {}).get('input') or '-',
+                rate=(f'{r_*100:.1f}%' if r_ is not None else '-'),
+                ttft=(f'{ttft:.0f}ms' if ttft else '-'))
+
+def session_lines(lines, min_input=12600):
+    """Session schedule rows (>= min_input); also drops bare prefix rows with no suffix
+    (~12.0k, a fallback guard)"""
+    return [l for l in lines
+            if l.get('input') and l['input'].isdigit() and int(l['input']) >= min_input]
+
+def npu_poll(st, stop_ev):
+    """Sample npu-smi (AICore%/HBM%) inside each prefill container via kubectl exec every 3s"""
+    while not stop_ev.is_set():
+        for p in st['pods']:
+            so, _ = run(['kubectl', 'exec', '-n', NS, p['name'], '--', 'npu-smi', 'info'], 15)
+            utils, hbms = [], []
+            for m in re.finditer(r'NA\s*\|\s*(\d+)\s+(\d+)\s*/\s*(\d+)\s+(\d+)\s*/\s*(\d+)', so or ''):
+                utils.append(int(m.group(1)))
+                if int(m.group(5)) > 0:
+                    hbms.append(int(m.group(4)) / int(m.group(5)) * 100)
+            if utils:
+                st['npu'][p['name']] = (sum(utils) // len(utils),
+                                        int(sum(hbms) / len(hbms)) if hbms else 0)
+        stop_ev.wait(3.0)
+
+# ---------------- Ready state and start switch ----------------
+def base_state(tl=None):
+    return dict(phase=0, awaiting=True, note=lambda: IDLE_NOTE, pods=[],
+                cond_reg=[0, 2, []], holder=None, s1_rows=[],
+                s2_note=lambda: T('待生成', 'To be generated'), pair_rows=[], sum1={}, sum2={},
+                route_sum='', npu={},
+                v1=T('待判定', 'pending'), verdict='', elapsed=0,
+                timeline=tl if tl is not None else [])
+
+
+def fixture_state():
+    st = base_state([])
+    p0 = dict(name='vllm-0-prefill-0-0', ip='10.0.0.11')
+    p1 = dict(name='vllm-0-prefill-1-0', ip='10.0.0.15')
+    st.update(awaiting=False, phase=3, elapsed=95,
+              note=lambda: T('并发分流 轮3/3 · 持有者 P-0', 'Routing round 3/3 · holder P-0'),
+              pods=[p0, p1],
+              npu={p0['name']: (78, 58), p1['name']: (42, 31)},
+              holder=p0['name'], cond_reg=[2, 2, ['0', '1']],
+              bg=dict(on=True, sent=120, target=p0['name']),
+              s1_rows=[
+                  dict(tag=T('轮1', 'R1'), dn='P-0', policy='kv_cache_affinity',
+                       matched='12288', inp='13149', rate='93.5%', ttft='420ms'),
+                  dict(tag=T('轮2', 'R2'), dn='P-0', policy='kv_cache_affinity',
+                       matched='12288', inp='13149', rate='93.5%', ttft='410ms'),
+                  dict(tag=T('轮3', 'R3'), dn='P-0', policy='kv_cache_affinity',
+                       matched='12288', inp='13149', rate='93.5%', ttft='415ms'),
+              ],
+              pair_rows=[
+                  dict(tag=T('轮1', 'R1'), a1='P-0', p1='kv_cache_affinity', m1='12288', r1='93.5%',
+                       t1='420ms', a2='P-1', p2='load_balance', m2='None', t2='380ms'),
+                  dict(tag=T('轮2', 'R2'), a1='P-0', p1='kv_cache_affinity', m1='12288', r1='93.5%',
+                       t1='410ms', a2='P-1', p2='load_balance', m2='None', t2='390ms'),
+                  dict(tag=T('轮3', 'R3'), a1='P-0', p1='kv_cache_affinity', m1='12288', r1='93.5%',
+                       t1='415ms', a2='P-1', p2='load_balance', m2='None', t2='385ms'),
+              ],
+              v1='3/3 ✓',
+              verdict=T('亲和性生效：会话1 持续命中持有实例，会话2 分流到空闲实例', 'Affinity works: session 1 keeps hitting its holder; session 2 is routed to an idle instance'))
+    st['timeline'] = [
+        ('14:31:02', T('会话1 轮1 → P-0 [kv_cache_affinity] 93% TTFT=420ms', 'Session 1 round 1 → P-0 [kv_cache_affinity] 93% TTFT=420ms')),
+        ('14:31:08', T('会话2 轮1 → P-1 [load_balance] TTFT=380ms', 'Session 2 round 1 → P-1 [load_balance] TTFT=380ms')),
+        ('14:31:20', T('会话1 轮2 → P-0 [kv_cache_affinity] 93% TTFT=410ms', 'Session 1 round 2 → P-0 [kv_cache_affinity] 93% TTFT=410ms')),
+        ('14:31:26', T('会话2 轮2 → P-1 [load_balance] TTFT=390ms', 'Session 2 round 2 → P-1 [load_balance] TTFT=390ms')),
+    ]
+    return st
+
+
+def run_check():
+    sizes = [(60, 24), (80, 30), (118, 40), (160, 50), (118, 24), (80, 20)]
+    cases = [('idle', base_state([])), ('full', fixture_state())]
+    bad = 0
+    for name, st in cases:
+        for W, H in sizes:
+            lines = render_frame(st, W, H)
+            issues = []
+            if len(lines) != H:
+                issues.append('行数 %d != %d' % (len(lines), H))
+            for i, ln in enumerate(lines):
+                if vwidth(ln) != W:
+                    issues.append('第 %d 行宽 %d != %d' % (i + 1, vwidth(ln), W))
+                    break
+                if '\n' in ln:
+                    issues.append('第 %d 行含换行' % (i + 1))
+                    break
+            if issues:
+                bad += 1
+                print('FAIL %-5s %3dx%-3d  %s' % (name, W, H, '; '.join(issues)))
+            else:
+                print('OK   %-5s %3dx%-3d  lines=%d' % (name, W, H, len(lines)))
+    print('检查完成: %d 组, 失败 %d 组' % (len(cases) * len(sizes), bad))
+    return 0 if bad == 0 else 1
+
+
+def wait_start(st, start_t):
+    """After entering the UI, stay in the ready state; the run really starts on Enter/Space"""
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd) if (termios and not EMBEDDED) else None
+    if termios and not EMBEDDED:
+        tty.setcbreak(fd)
+    try:
+        pods = get_prefill_pods()
+        st['pods'] = pods
+        if pods:
+            j = cond_workers()
+            ips = set(re.findall(r'tcp://([\d.]+):', json.dumps(j)))
+            ids = sorted(set(re.findall(r'vllm-prefill-(\d+)', json.dumps(j))))
+            want = {p['ip'] for p in pods if p.get('ready')}
+            st['cond_reg'] = [len(want & ips), len(want), ids]
+        st['note'] = lambda: IDLE_NOTE
+        while True:
+            draw(st, start_t)
+            if termios:
+                r, _, _ = select.select([fd], [], [], 2.0)
+                if not r:
+                    st['pods'] = get_prefill_pods() or st['pods']
+                    continue
+                ch = os.read(fd, 1)
+                if ch in (b'\r', b'\n', b' '):
+                    return True
+                if ch in (b'q', b'Q', b'\x1b'):
+                    return False
+            else:
+                line = sys.stdin.readline().strip().lower()
+                return line not in ('q', 'quit')
+    finally:
+        if old is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+# ---------------- Main flow ----------------
+def main():
+    global COLOR_ON, OVERRIDE_W, OVERRIDE_H, EMBEDDED, LANG
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--lang', choices=['en', 'zh'], default='en')
+    ap.add_argument('--url', default=DEF_URL)
+    ap.add_argument('--model', default='deepseek_v2_lite_chat')
+    ap.add_argument('--prefix-tokens', type=int, default=6000)
+    ap.add_argument('--suffix-tokens', type=int, default=512)
+    ap.add_argument('--turns', type=int, default=4, help='阶段1 会话1 多轮数')
+    ap.add_argument('--rounds', type=int, default=5, help='阶段3 并发轮数')
+    ap.add_argument('--max-tokens', type=int, default=32)
+    ap.add_argument('--snapshot', action='store_true', help='仅渲染一帧后退出')
+    ap.add_argument('--fixture', action='store_true', help='--snapshot 渲染完整样例')
+    ap.add_argument('--check', action='store_true', help='多尺寸渲染自检')
+    ap.add_argument('--embedded', action='store_true', help='由 main.py 同屏嵌入调用')
+    ap.add_argument('--width', type=int, default=0)
+    ap.add_argument('--height', type=int, default=0)
+    ap.add_argument('--no-color', action='store_true')
+    a = ap.parse_args()
+
+    COLOR_ON = (not a.no_color) and os.environ.get('NO_COLOR') is None
+    OVERRIDE_W, OVERRIDE_H = a.width, a.height
+    EMBEDDED = a.embedded
+    LANG = a.lang
+
+    if a.check:
+        return run_check()
+    if a.fixture and not a.snapshot:
+        print('--fixture 仅用于 --snapshot / --check', file=sys.stderr)
+        return 2
+
+    if a.snapshot:
+        if a.fixture:
+            st = fixture_state()
+        else:
+            st = base_state([])
+            st['pods'] = get_prefill_pods()
+            st['elapsed'] = 0
+        W, H, left = term_size()
+        lines = render_frame(st, W, H)
+        if left:
+            lines = [' ' * left + x for x in lines]
+        sys.stdout.write('\n'.join(lines) + '\n')
+        return
+
+    if not sys.stdin.isatty():
+        print('需要交互终端；可用 --snapshot 预览界面。', file=sys.stderr)
+        return
+
+    old = None
+    if not EMBEDDED:
+        if termios is None:
+            print('当前平台不支持交互终端；可用 --snapshot 预览界面。', file=sys.stderr)
+            return
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+        sys.stdout.write('\033[?1049h\033[?25l\033[2J')
+        sys.stdout.flush()
+    start = time.time()
+    st = base_state(timeline)
+    cr_changed = False
+    try:
+        if not wait_start(st, start):
+            return
+        st['awaiting'] = False
+        start = time.time()
+        ev(T('开始: 会话1多轮预热,生成会话2,并发分流', 'Start: session-1 warm-up, create session 2, then concurrent routing'))
+        # ---- Phase 0: environment self-check ----
+        cr_min(2)
+        cr_changed = True
+        t0 = time.time()
+        pods = []
+        while time.time() - t0 < 600:
+            st['note'] = lambda: T('等待 2 个 prefill 实例就绪(%ds)',
+                                   'Waiting for 2 prefill instances (%ds)') % (time.time() - t0)
+            pods = get_prefill_pods()
+            st['pods'] = pods
+            draw(st, start)
+            if len([p for p in pods if p.get('ready')]) >= 2:
+                break
+            time.sleep(TICK)
+        pods = [p for p in pods if p.get('ready')]
+        if len(pods) < 2:
+            ev(T('环境自检失败: 无 2 个就绪 prefill 实例,退出', 'Self-check failed: fewer than 2 ready prefill instances; exiting'))
+            return
+        ev(T('2 个 prefill 实例就绪: %s', '2 prefill instances ready: %s') % (
+            [alias(p["name"]) for p in pods],))
+
+        # ---- NPU sampling thread (AICore/HBM) ----
+        npu_stop = threading.Event()
+        threading.Thread(target=npu_poll, args=(st, npu_stop), daemon=True).start()
+        ev(T('NPU 采样线程启动: 每3s', 'NPU sampling thread started: every 3s'))
+
+        # ---- Phase 1: warm-up (including the conductor registration wait) ----
+        st['phase'] = 1
+        run_seed = int(time.time()) % 10**8
+        ev(T('每次运行随机生成前缀', 'Random prefixes generated for this run'))
+        P_A = gen_text(a.prefix_tokens, seed=run_seed)
+        S_A = gen_text(a.suffix_tokens, seed=run_seed + 1)
+        t0 = time.time()
+        while time.time() - t0 < 300:
+            j = cond_workers()
+            ips = set(re.findall(r'tcp://([\d.]+):', json.dumps(j)))
+            ids = sorted(set(re.findall(r'vllm-prefill-(\d+)', json.dumps(j))))
+            want = {p['ip'] for p in pods if p.get('ready')}
+            st['cond_reg'] = [len(want & ips), len(want), ids]
+            st['note'] = lambda: T(
+                '等待 conductor 注册 %d/%d(%ds)',
+                'Waiting for conductor registration %d/%d (%ds)') % (
+                st["cond_reg"][0], st["cond_reg"][1], time.time() - t0)
+            draw(st, start)
+            if want <= ips:
+                break
+            time.sleep(TICK)
+        ev(T('conductor 注册齐备: instances=%s',
+             'Conductor registration complete: instances=%s') % (st["cond_reg"][2],))
+        st['note'] = lambda: T('会话1 多轮预热', 'Session 1 multi-turn warm-up')
+        draw(st, start)
+
+        s1_rows, hist = [], {}
+        pre_ok = 0
+        for i in range(a.turns):
+            since = datetime.datetime.utcnow()
+            ttft, err = chat(a.url, a.model, P_A + ' ' + S_A + f' s1t{i}', a.max_tokens)
+            time.sleep(0.6)
+            sl = session_lines(sched_lines(since))
+            sl = sl[0] if sl else None
+            row = row_of(sl, pods, T('轮%d', 'R%d') % (i + 1), ttft)
+            s1_rows.append(row)
+            st['s1_rows'] = s1_rows
+            hist[row['inst']] = hist.get(row['inst'], 0) + 1
+            ok = row['inst'] and sl and sl.get('policy') == 'kv_cache_affinity' \
+                and (sl.get('matched') or 'None') != 'None' and sl['matched'].isdigit() \
+                and int(sl['matched']) > 0
+            ev(T('会话1轮%d: %s  TTFT=%s', 'Session-1 round %d: %s  TTFT=%s') % (
+                i + 1, fmt_sl(sl, pods), row["ttft"])
+               + (T('  错误:%s', '  error:%s') % err if err else ''))
+            if i > 0 and ok:
+                pre_ok += 1
+            draw(st, start)
+        holder = max(hist, key=hist.get)
+        st['holder'] = holder
+        ev(T('阶段1完成: 持有者▶▶ %s  预热轮亲和=%d/%d',
+             'Phase 1 done: holder ▶▶ %s  warm-up affinity=%d/%d') % (
+            alias(holder), pre_ok, a.turns - 1))
+        draw(st, start)
+
+        # ---- Phase 2: create session 2 + silent link check ----
+        st['phase'] = 2
+        st['note'] = lambda: T('生成会话2 前缀 + 链路自检', 'Generate session-2 prefix + link check')
+        st['s2_note'] = lambda: T('前缀生成中…', 'Generating prefix…')
+        draw(st, start)
+        S_B = gen_text(a.suffix_tokens, seed=run_seed + 2)
+        PB = [gen_text(a.prefix_tokens, seed=run_seed + 100000 + r) for r in range(a.rounds)]
+        st['s2_note'] = lambda: T('%d 个独立随机新前缀已就绪', '%d new random prefixes ready') % a.rounds
+        draw(st, start)
+        if not canary(a.url, a.model, P_A + ' ' + S_A + ' canary', pods):
+            ev(T('链路自检未恢复,终止', 'Link check did not recover; aborted'))
+            st['verdict'] = T('✗ 链路自检失败,终止', '✗ Link check failed; aborted')
+            draw(st, start)
+            time.sleep(15)
+            return
+        ev(T('链路自检通过', 'Link check passed'))
+
+        # ---- Phase 3: concurrent routing ----
+        st['phase'] = 3
+        pair_rows = []
+        r1_ok = 0
+        s1_input = P_A + ' ' + S_A               # session-1 base input (same as warm-up)
+        for r in range(a.rounds):
+            s1_input += ' ' + gen_text(512, seed=run_seed + 2000 + r)   # +512 tokens per round
+            nu = st['npu'].get(holder)
+            nu_txt = T('持有者AICore %d%%', 'holder AI core %d%%') % nu[0] if nu else ''
+            st['note'] = lambda: T('并发分流 轮%d/%d  %s',
+                                   'Routing round %d/%d  %s') % (
+                r + 1, a.rounds, nu_txt)
+            draw(st, start)
+            res = {}
+            since = datetime.datetime.utcnow()   # one window per round; filter input, then arrival
+            t1 = threading.Thread(target=send,
+                                  args=(a.url, a.model, s1_input + f' s1r{r}', a.max_tokens, res, 's1'))
+            t2 = threading.Thread(target=send,
+                                  args=(a.url, a.model, PB[r] + ' ' + S_B + f' s2r{r}', a.max_tokens, res, 's2'))
+            t1.start()
+            time.sleep(0.2)
+            t2.start()
+            t1.join()
+            t2.join()
+            time.sleep(0.8)
+            sess = session_lines(sched_lines(since))
+            sl1 = sess[0] if len(sess) >= 1 else None
+            sl2 = sess[1] if len(sess) >= 2 else None
+            if len(sess) != 2:
+                ev(T('轮%d: 会话调度行数=%d,归属可能失准',
+                     'Round %d: session schedule rows=%d; attribution may be off') % (
+                    r + 1, len(sess)))
+            row1 = row_of(sl1, pods, T('会话1(A)', 'S1(A)'), res['s1']['ttft'])
+            row2 = row_of(sl2, pods, T('会话2(B)', 'S2(B)'), res['s2']['ttft'])
+            i1, i2 = row1['inst'], row2['inst']
+            m1 = row1['matched']
+            p1, p2 = row1['policy'], row2['policy']
+            ok1 = i1 == holder and p1 == 'kv_cache_affinity' \
+                and m1 != 'None' and m1.isdigit() and int(m1) > 0
+            if ok1:
+                r1_ok += 1
+            pair_rows.append(dict(tag=T('轮%d', 'R%d') % (r + 1), i1=i1, a1=alias(i1), p1=p1,
+                                  m1=m1, r1=row1['rate'], t1=row1['ttft'],
+                                  i2=i2, a2=alias(i2), p2=p2,
+                                  m2=row2['matched'], t2=row2['ttft']))
+            st['sum1'][i1] = st['sum1'].get(i1, 0) + 1
+            st['sum2'][i2] = st['sum2'].get(i2, 0) + 1
+
+            def _rs(s1m=dict(st['sum1']), s2m=dict(st['sum2'])):
+                p1s = ', '.join(f'{alias(k)}×{v}' for k, v in s1m.items()) or '-'
+                p2s = ', '.join(f'{alias(k)}×{v}' for k, v in s2m.items()) or '-'
+                return T('会话1 ▶▶ %s   会话2 ▶▶ %s', 'Session 1 ▶▶ %s   Session 2 ▶▶ %s') % (p1s, p2s)
+            st['route_sum'] = _rs
+            st['pair_rows'] = pair_rows
+            st['v1'] = f'{r1_ok}/{a.rounds} ' + ('✓' if r1_ok == a.rounds else ('…' if r1_ok == 0 else '?'))
+            ev(T('轮%d: 会话1▶▶%s[%s]  会话2▶▶%s[%s]',
+                 'Round %d: session 1 ▶▶ %s[%s]  session 2 ▶▶ %s[%s]') % (
+                r + 1, alias(i1), p1, alias(i2), p2))
+            draw(st, start)
+
+        # ---- Phase 4: summary ----
+        st['phase'] = 4
+        v1 = '✓' if r1_ok == a.rounds else '✗'
+        st['v1'] = f'{r1_ok}/{a.rounds} {v1}'
+        if v1 == '✓':
+            st['verdict'] = T('✓ 会话1亲和路由至持有实例,亲和性生效', '✓ Session 1 affinity-routed to its holder; affinity works')
+        else:
+            st['verdict'] = T('? 存在异常轮次,详见时间线', '? Some rounds were abnormal; see timeline')
+        st['note'] = lambda: T('运行完成 — 结论已保存至 /root/kv_affinity_report.log', 'Run complete — result saved to /root/kv_affinity_report.log')
+        while True:                          # stay on the summary screen until Ctrl-C
+            draw(st, start)
+            time.sleep(TICK)
+    except KeyboardInterrupt:
+        ev(T('用户中断', 'Interrupted by user'))
+    finally:
+        try:
+            npu_stop.set()                   # stop NPU sampling
+        except NameError:
+            pass
+        if cr_changed:
+            cr_min(1)
+            ev(T('CR scalingPolicy.minReplicas 已恢复 1', 'CR scalingPolicy.minReplicas restored to 1'))
+        if not EMBEDDED:
+            if termios is not None and old is not None:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            sys.stdout.write('\033[?25h\033[?1049l')
+            sys.stdout.flush()
+            print(T('已退出,事件与结论保存在 %s', 'Exited; events and result saved to %s') % REPORT)
+
+if __name__ == '__main__':
+    main()
