@@ -1,20 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-MindIE-Motor pooling test (Mooncake KV Store) TUI
-Flow: environment self-check ▶▶ pool warmup (build the store) ▶▶ 5 rounds at concurrency 1
-(each round appends 4096 tok to the end of the previous round's prompt)
-Shows: mooncake store total capacity / current usage · per-request KV cache hit rate (from the
-       real prefill engine increment), split into prefix cache hit rate and external prefix cache
-       hit rate
-Metric: per-request hit = real prefill engine increment over prompt_tokens:
-        Δ(prefix_cache_hits_total + external_prefix_cache_hits_total) / prompt_tokens
-      prefix cache hit rate = Δprefix_cache_hits_total / prompt_tokens (in-engine HBM reuse)
-      external prefix cache hit rate = Δexternal_prefix_cache_hits_total / prompt_tokens
-      (Mooncake pool DRAM→HBM)
-      Note: decode reports usage.cached_tokens as always 0 (its prefix caching is off), so it is
-            not used; AscendStoreConnector writes into the pool asynchronously, so rounds must
-            wait (--inter-round-wait, default 12s) before hits can occur
+Mooncake KV-store pooling verification (TUI): warms up the pool, then reports
+store usage and per-request KV hit rates.
 Usage: python3 mooncake_pool.py   Ctrl-C exits at any time
 """
 import argparse, json, os, random, re, select, string, subprocess, sys, threading, time, unicodedata

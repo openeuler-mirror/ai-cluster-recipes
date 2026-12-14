@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Benchmark harness (TUI).
-Pick input lengths and concurrency values, then run vllm bench serve for each
-group in the cartesian product; output length is fixed at 128 with 10 prompts per
-group; the results table shows TTFT / TPOT / end-to-end time.
+Benchmark (TUI): sweeps input length × concurrency, reports TTFT / TPOT /
+end-to-end time per group.
 """
 import argparse
 import json

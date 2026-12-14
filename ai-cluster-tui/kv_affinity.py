@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-MindIE-Motor KV cache affinity scheduling (TUI)
-Flow: environment self-check ▶▶ session-1 multi-turn warm-up (build KV holds) ▶▶
-create session 2 ▶▶ send both sessions at once ▶▶ observe routing ▶▶ summary
-Effect: session 1 ▶▶ holder instance [kv_cache_affinity, matched>0];
-session 2 ▶▶ another instance [load_balance]
-Criterion: coordinator `scheduled` logs (policy/matched/committed); acceptance method per the docs
-Usage: python3 kv_affinity.py   Ctrl-C to exit at any time (restores minReplicas=1)
+KV-cache affinity scheduling verification (TUI): same-prefix requests keep
+hitting the instance that holds the KV.
+Usage: python3 kv_affinity.py   Ctrl-C to exit (restores minReplicas=1)
 """
 import argparse, datetime, json, os, random, re, select, string, subprocess, sys, threading, time, unicodedata
 from urllib import request as ureq

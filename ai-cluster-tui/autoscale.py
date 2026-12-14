@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-MindIE-Motor autoscaling (TUI)
-Phases: environment self-check → steady baseline → load injection · scale-out
-        → full-load observation → stop load · scale-in → summary
-Load generator: runs `vllm bench serve` inside the container (HF_HUB_OFFLINE + local tokenizer)
-
-Usage:
-  python3 autoscale.py                 Standalone run (Ctrl-C to exit)
+MindIE-Motor autoscaling walkthrough (TUI): inject load and watch scale-out /
+scale-in; load is generated in-container by `vllm bench serve`.
+Usage: python3 autoscale.py   standalone run (Ctrl-C to exit)
 """
 import argparse
 import json

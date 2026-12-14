@@ -2,8 +2,6 @@
 
 A terminal-UI (TUI) toolkit for **openEuler / AI Infra** inference clusters, built around **MindIE-Motor** (Coordinator + Prefill/Decode engines). It provides an operations console, an autoscaling walkthrough, and three targeted verification tools.
 
-Each tool is a single-file script that depends only on the Python 3 standard library; no pip installation is required.
-
 ## Components
 
 | File | Purpose | Description |

@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-openEuler · AI Infra inference cluster console (main TUI screen)
-Layout: big logo → environment check → node info → feature selection → status bar
-- Environment check: six items, each explaining what is checked and its current value
-- Node info: per-card AI/HBM/temperature/power/resident instance, host resources at the bottom
-- Feature selection: expanded feature descriptions plus current load, KV pool and operation hints
-Window fit: width fills up to 240 cols; short height compresses in stages, spare height centers.
+openEuler · AI Infra inference cluster console (TUI): environment check,
+node/Pod status, feature selection and service start.
 Usage: python3 main.py           interactive run (↑↓ select, Enter open, q quit)
 """
 import argparse
