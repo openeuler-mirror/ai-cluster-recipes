@@ -1,4 +1,4 @@
-# aidc-ai-infra-tui
+# ai-cluster-tui
 
 面向 **openEuler / AI Infra** 推理集群的终端 UI(TUI)工具集,围绕 **MindIE-Motor**(Coordinator + Prefill/Decode 引擎)构建;提供运维控制台、扩缩容流程演示和三个专项验证工具。
 
