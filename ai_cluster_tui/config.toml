@@ -1,0 +1,47 @@
+# Environment configuration for the ai_cluster_tui tools: edit this file
+# to move the tools to another cluster; the scripts stay unchanged.
+
+# ---- cluster ----
+namespace = "mindie-motor"
+inferservice_set = "vllm"
+inferservice_set_crd = "inferservicesets.mindcluster.huawei.com"
+prefill_pod = "vllm-0-prefill-0-0"
+prefill_scaler = "vllm-0-prefill-scaler"
+decode_scaler = "vllm-0-decode-scaler"
+conductor_service = "kv-conductor-vllm-0-kv-conductor"
+coordinator_deployment = "vllm-0-coordinator-0"
+
+# ---- network ----
+coordinator_host = "192.0.2.10"
+coordinator_port = 31015          # NodePort of the Coordinator
+conductor_port = 13333            # KV conductor, distinct from the Coordinator
+engine_metrics_port = 10000       # per-engine metrics, bound to the Pod IP
+observability_url = "http://127.0.0.1:31017/metrics"   # requires a local port-forward
+kv_store_metrics_url = "http://127.0.0.1:50090/metrics"   # loopback inside the kv-store pod
+
+# ---- model and data ----
+model_id = "deepseek_v2_lite_chat"
+tokenizer_path = "/mnt/weights/DeepSeek-V2-Lite-Chat"
+# used only when load_dataset.jsonl exists next to the scripts
+load_dataset_pod = "/mnt/aidc/load_dataset.jsonl"
+
+# ---- host ----
+data_mount = "/mnt/"
+cann_root = "/usr/local/Ascend"
+motor_image_key = "mindie-motor"   # substring of the Motor image in `docker images`
+deploy_dir = "/home/examples/deployer"
+# deploy_config_dir = "/home/examples/deployer/deepseek_config"   # optional, derived if unset
+deploy_log = "/tmp/aidc_deploy.log"
+
+# ---- output files (relative to the script dir; log/ is created automatically) ----
+autoscale_bench_log = "log/autoscale_bench.log"
+autoscale_report = "log/autoscale_report.log"
+kv_affinity_report = "log/kv_affinity_report.log"
+mooncake_pool_report = "log/mooncake_pool_report.log"
+benchmark_log_dir = "log/benchmark"
+
+# ---- benchmark ----
+lengths = [128, 512, 1024, 2048]
+batches = [1, 4, 8, 16]
+output_length = 128
+num_prompts = 10

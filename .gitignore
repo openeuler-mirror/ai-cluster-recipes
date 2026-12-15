@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.python-version
+.venv/
+venv/
+env/
+
+# 测试/演示运行时产物（脚本默认写入 /root，以下为本地调试时可能落地的情况）
+*.log
+log/
+
+# 打包与分发
+build/
+dist/
+*.egg-info/
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+*.swp
+
+# 本地构建/PR 工作区
+.work/
