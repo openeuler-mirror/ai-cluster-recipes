@@ -8,8 +8,6 @@ venv/
 env/
 
 # 测试/演示运行时产物（脚本默认写入 /root，以下为本地调试时可能落地的情况）
-*_report.log
-demo_bench.log
 *.log
 log/
 
