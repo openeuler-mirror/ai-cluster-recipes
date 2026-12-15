@@ -1,4 +1,4 @@
-# Environment configuration for the ai-cluster-tui tools: edit this file
+# Environment configuration for the ai_cluster_tui tools: edit this file
 # to move the tools to another cluster; the scripts stay unchanged.
 
 # ---- cluster ----
